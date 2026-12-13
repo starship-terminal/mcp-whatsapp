@@ -8,7 +8,35 @@ import json
 import audio
 
 MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
-WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
+# Bearer token the bridge writes on first start (mode 0600). Read on every call
+# so a regenerated token is picked up without restarting the MCP server.
+BRIDGE_TOKEN_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'api_token')
+# Must match the bridge's WHATSAPP_BRIDGE_ADDR (default 127.0.0.1:8080).
+WHATSAPP_API_BASE_URL = os.environ.get("WHATSAPP_API_BASE_URL", "http://127.0.0.1:8080/api").rstrip("/")
+
+
+class BridgeTokenError(Exception):
+    """The bridge API token file is missing, unreadable or empty."""
+
+
+def _bridge_headers() -> dict:
+    """Return the Authorization header for the bridge's REST API."""
+    try:
+        with open(BRIDGE_TOKEN_PATH, encoding="utf-8") as f:
+            token = f.read().strip()
+    except OSError as e:
+        raise BridgeTokenError(
+            f"Cannot read the WhatsApp bridge API token at {BRIDGE_TOKEN_PATH} "
+            f"({e.strerror}). Start the WhatsApp bridge once so it creates the token."
+        ) from None
+    if not token:
+        raise BridgeTokenError(f"The WhatsApp bridge API token at {BRIDGE_TOKEN_PATH} is empty.")
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _bridge_post(endpoint: str, payload: dict) -> requests.Response:
+    """POST a JSON payload to the bridge with the API token attached."""
+    return requests.post(f"{WHATSAPP_API_BASE_URL}/{endpoint}", json=payload, headers=_bridge_headers())
 
 @dataclass
 class Message:
@@ -628,13 +656,12 @@ def send_message(recipient: str, message: str) -> Tuple[bool, str]:
         if not recipient:
             return False, "Recipient must be provided"
         
-        url = f"{WHATSAPP_API_BASE_URL}/send"
         payload = {
             "recipient": recipient,
             "message": message,
         }
         
-        response = requests.post(url, json=payload)
+        response = _bridge_post("send", payload)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -643,6 +670,8 @@ def send_message(recipient: str, message: str) -> Tuple[bool, str]:
         else:
             return False, f"Error: HTTP {response.status_code} - {response.text}"
             
+    except BridgeTokenError as e:
+        return False, str(e)
     except requests.RequestException as e:
         return False, f"Request error: {str(e)}"
     except json.JSONDecodeError:
@@ -662,13 +691,12 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
         if not os.path.isfile(media_path):
             return False, f"Media file not found: {media_path}"
         
-        url = f"{WHATSAPP_API_BASE_URL}/send"
         payload = {
             "recipient": recipient,
             "media_path": media_path
         }
         
-        response = requests.post(url, json=payload)
+        response = _bridge_post("send", payload)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -677,6 +705,8 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
         else:
             return False, f"Error: HTTP {response.status_code} - {response.text}"
             
+    except BridgeTokenError as e:
+        return False, str(e)
     except requests.RequestException as e:
         return False, f"Request error: {str(e)}"
     except json.JSONDecodeError:
@@ -702,13 +732,12 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
             except Exception as e:
                 return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
         
-        url = f"{WHATSAPP_API_BASE_URL}/send"
         payload = {
             "recipient": recipient,
             "media_path": media_path
         }
         
-        response = requests.post(url, json=payload)
+        response = _bridge_post("send", payload)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -717,6 +746,8 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
         else:
             return False, f"Error: HTTP {response.status_code} - {response.text}"
             
+    except BridgeTokenError as e:
+        return False, str(e)
     except requests.RequestException as e:
         return False, f"Request error: {str(e)}"
     except json.JSONDecodeError:
@@ -735,13 +766,12 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
         The local file path if download was successful, None otherwise
     """
     try:
-        url = f"{WHATSAPP_API_BASE_URL}/download"
         payload = {
             "message_id": message_id,
             "chat_jid": chat_jid
         }
         
-        response = requests.post(url, json=payload)
+        response = _bridge_post("download", payload)
         
         if response.status_code == 200:
             result = response.json()
@@ -756,6 +786,9 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
             print(f"Error: HTTP {response.status_code} - {response.text}")
             return None
             
+    except BridgeTokenError as e:
+        print(str(e))
+        return None
     except requests.RequestException as e:
         print(f"Request error: {str(e)}")
         return None

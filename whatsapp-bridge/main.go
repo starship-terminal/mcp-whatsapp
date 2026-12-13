@@ -2,12 +2,18 @@ package main
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
+	"mime"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -288,7 +294,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			return false, fmt.Sprintf("Error uploading media: %v", err)
 		}
 
-		fmt.Println("Media uploaded", resp)
+		fmt.Println("Media uploaded")
 
 		// Create the appropriate message type based on media type
 		switch mediaType {
@@ -676,9 +682,13 @@ func extractDirectPathFromURL(url string) string {
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, listenAddr, token string) {
+	// A dedicated mux, so only these routes are served and every one of them
+	// goes through apiGuard (see apiGuard below).
+	mux := http.NewServeMux()
+
 	// Handler for sending messages
-	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -703,11 +713,12 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		fmt.Println("Received request to send message", req.Message, req.MediaPath)
+		// Log the request without its text, recipient or media path.
+		fmt.Println("Received request to send a message")
 
 		// Send the message
 		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
-		fmt.Println("Message sent", success, message)
+		fmt.Println("Send request finished, success:", success)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
 
@@ -724,7 +735,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Handler for downloading media
-	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -774,13 +785,18 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	server, err := newAPIServer(listenAddr, token, mux)
+	if err != nil {
+		fmt.Printf("REST API server error: %v\n", err)
+		return
+	}
+
 	// Start the server
-	serverAddr := fmt.Sprintf(":%d", port)
-	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
+	fmt.Printf("Starting REST API server on %s...\n", listenAddr)
 
 	// Run server in a goroutine so it doesn't block
 	go func() {
-		if err := http.ListenAndServe(serverAddr, nil); err != nil {
+		if err := server.ListenAndServe(); err != nil {
 			fmt.Printf("REST API server error: %v\n", err)
 		}
 	}()
@@ -797,6 +813,22 @@ func main() {
 	// Create directory for database if it doesn't exist
 	if err := os.MkdirAll("store", 0755); err != nil {
 		logger.Errorf("Failed to create store directory: %v", err)
+		return
+	}
+
+	// Resolve the REST API address and token before connecting, so a bad
+	// setting fails fast and the API never starts without a token.
+	listenAddr, nonLoopback, err := resolveListenAddr()
+	if err != nil {
+		logger.Errorf("%v", err)
+		return
+	}
+	if nonLoopback {
+		logger.Warnf("%s=%s exposes the REST API beyond this machine. Anyone who can reach it and has the token can send messages and read local files. Use a loopback address unless you know you need this.", listenAddrEnv, listenAddr)
+	}
+	apiToken, err := loadOrCreateAPIToken(apiTokenFile)
+	if err != nil {
+		logger.Errorf("Failed to load REST API token: %v", err)
 		return
 	}
 
@@ -906,7 +938,7 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	startRESTServer(client, messageStore, listenAddr, apiToken)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -1345,4 +1377,219 @@ func placeholderWaveform(duration uint32) []byte {
 	}
 
 	return waveform
+}
+
+// Access control for the bridge's local REST API.
+//
+// The API can send WhatsApp messages as the account owner and upload any file
+// the bridge process can read, so it must only answer the local MCP server.
+// Three layers enforce that:
+//
+//  1. The server binds to loopback by default (WHATSAPP_BRIDGE_ADDR).
+//  2. Every request must carry a bearer token that the bridge stores in
+//     store/api_token (mode 0600) and the MCP server reads from disk.
+//  3. Requests from browsers are refused: any Origin header, a Host header
+//     that is not a loopback name with the bound port (DNS rebinding), or a
+//     POST without Content-Type: application/json (cross-origin simple form
+//     posts) is rejected before the handler runs.
+
+const (
+	// listenAddrEnv overrides the REST API listen address.
+	listenAddrEnv = "WHATSAPP_BRIDGE_ADDR"
+	// defaultListenAddr keeps the API on the loopback interface.
+	defaultListenAddr = "127.0.0.1:8080"
+	// apiTokenFile is the bearer token file, relative to the bridge's working
+	// directory, next to messages.db and whatsapp.db.
+	apiTokenFile = "store/api_token"
+	// apiTokenBytes is the amount of randomness in a new token.
+	apiTokenBytes = 32
+	// maxRequestBodyBytes caps JSON request bodies. The largest legitimate
+	// body is a text message, which WhatsApp limits to about 64K characters.
+	maxRequestBodyBytes = 1 << 20
+)
+
+// resolveListenAddr returns the REST API listen address from the environment,
+// falling back to loopback. The boolean is true when the address is not a
+// loopback address, so the caller can warn.
+func resolveListenAddr() (string, bool, error) {
+	addr := strings.TrimSpace(os.Getenv(listenAddrEnv))
+	if addr == "" {
+		addr = defaultListenAddr
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid %s %q: %v", listenAddrEnv, addr, err)
+	}
+	if port == "" {
+		return "", false, fmt.Errorf("invalid %s %q: missing port", listenAddrEnv, addr)
+	}
+	return addr, !isLoopbackHost(host), nil
+}
+
+// isLoopbackHost reports whether host names the loopback interface.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// loadOrCreateAPIToken returns the token stored at path, creating it with
+// mode 0600 from crypto/rand on first use. An existing file is tightened to
+// 0600 if its permissions are wider.
+func loadOrCreateAPIToken(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return createAPIToken(path)
+	}
+	if err != nil {
+		return "", fmt.Errorf("read API token file: %v", err)
+	}
+	if err := restrictTokenFileMode(path); err != nil {
+		return "", err
+	}
+	token := strings.TrimSpace(string(data))
+	if len(token) < apiTokenBytes {
+		return "", fmt.Errorf("API token file %s is empty or too short; delete it to generate a new token", path)
+	}
+	return token, nil
+}
+
+func createAPIToken(path string) (string, error) {
+	buf := make([]byte, apiTokenBytes)
+	if _, err := cryptorand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate API token: %v", err)
+	}
+	token := hex.EncodeToString(buf)
+
+	// O_EXCL so two bridges starting at once cannot overwrite each other's token.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return loadOrCreateAPIToken(path)
+	}
+	if err != nil {
+		return "", fmt.Errorf("create API token file: %v", err)
+	}
+	if _, err := f.WriteString(token + "\n"); err != nil {
+		f.Close()
+		os.Remove(path)
+		return "", fmt.Errorf("write API token file: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return "", fmt.Errorf("close API token file: %v", err)
+	}
+	// The umask cannot widen 0600, but an explicit chmod keeps this independent
+	// of how the file was opened.
+	if err := restrictTokenFileMode(path); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+func restrictTokenFileMode(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat API token file: %v", err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(path, 0o600); err != nil {
+			return fmt.Errorf("restrict API token file permissions: %v", err)
+		}
+	}
+	return nil
+}
+
+// allowedHosts returns the Host header values the API accepts for a server
+// bound to listenAddr: the loopback names with the bound port, plus the bound
+// host itself when it is a specific non-loopback address.
+func allowedHosts(listenAddr string) (map[string]bool, error) {
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return nil, err
+	}
+	hosts := map[string]bool{}
+	add := func(h string) {
+		hosts[strings.ToLower(net.JoinHostPort(h, port))] = true
+		if port == "80" {
+			// Clients omit the default port from the Host header.
+			if strings.Contains(h, ":") {
+				h = "[" + h + "]"
+			}
+			hosts[strings.ToLower(h)] = true
+		}
+	}
+	for _, h := range []string{"localhost", "127.0.0.1", "::1"} {
+		add(h)
+	}
+	if host != "" {
+		if ip := net.ParseIP(host); ip == nil || !ip.IsUnspecified() {
+			add(host)
+		}
+	}
+	return hosts, nil
+}
+
+// apiGuard wraps next with the API's request checks. It fails closed: an
+// empty token rejects every request.
+func apiGuard(token string, hosts map[string]bool, next http.Handler) http.Handler {
+	want := []byte(token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !hosts[strings.ToLower(r.Host)] {
+			http.Error(w, "Forbidden host", http.StatusForbidden)
+			return
+		}
+		if _, ok := r.Header["Origin"]; ok {
+			http.Error(w, "Cross-origin requests are not allowed", http.StatusForbidden)
+			return
+		}
+
+		got, ok := bearerToken(r)
+		if !ok || len(want) == 0 || subtle.ConstantTimeCompare([]byte(got), want) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="whatsapp-bridge"`)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		if r.Method == http.MethodPost {
+			mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || mediaType != "application/json" {
+				http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+				return
+			}
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func bearerToken(r *http.Request) (string, bool) {
+	const prefix = "Bearer "
+	auth := r.Header.Get("Authorization")
+	if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
+		return "", false
+	}
+	return strings.TrimSpace(auth[len(prefix):]), true
+}
+
+// newAPIServer builds the HTTP server for the REST API with the guard applied
+// to every route.
+func newAPIServer(listenAddr, token string, mux *http.ServeMux) (*http.Server, error) {
+	hosts, err := allowedHosts(listenAddr)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Server{
+		Addr:              listenAddr,
+		Handler:           apiGuard(token, hosts, mux),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		// Sending large media uploads it to WhatsApp before the response is
+		// written, so the write timeout is generous.
+		WriteTimeout:   10 * time.Minute,
+		IdleTimeout:    60 * time.Second,
+		MaxHeaderBytes: 16 << 10,
+	}, nil
 }
