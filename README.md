@@ -46,6 +46,8 @@ Here's an example of what you can do when it's connected to Claude.
 
    After approximately 20 days, you will might need to re-authenticate.
 
+   On first start the bridge also creates its REST API token at `whatsapp-bridge/store/api_token` (see [Bridge API security](#bridge-api-security)). The MCP server reads it from there, so no extra setup is needed when both run on the same machine.
+
 3. **Connect to the MCP server**
 
    Copy the below json with the appropriate {{PATH}} values:
@@ -119,6 +121,18 @@ This application consists of two main components:
 - All message history is stored in a SQLite database within the `whatsapp-bridge/store/` directory
 - The database maintains tables for chats and messages
 - Messages are indexed for efficient searching and retrieval
+- `store/api_token` holds the bridge's REST API token (see below)
+
+### Bridge API security
+
+The bridge exposes a small REST API (`POST /api/send` and `POST /api/download`) that the MCP server calls. It can send messages as you and upload any file the bridge can read, so it is locked down:
+
+- **Loopback only.** The API listens on `127.0.0.1:8080` by default. Set `WHATSAPP_BRIDGE_ADDR` (for example `127.0.0.1:9090`) to change the address or port. A non-loopback value such as `0.0.0.0:8080` exposes the API to your network and is unsafe; the bridge logs a warning if you do this.
+- **Bearer token.** On first start the bridge writes a random 256-bit token to `whatsapp-bridge/store/api_token` with mode `0600` and reuses it afterwards. Every request must send `Authorization: Bearer <token>`; anything else gets `401`. Delete the file and restart the bridge to rotate the token. On Windows the file mode is not enforced, so rely on your user profile's permissions.
+- **No browser access.** Requests with an `Origin` header, a `Host` header other than `localhost`, `127.0.0.1` or `[::1]` with the bound port, or a POST body that is not `Content-Type: application/json` are refused. This blocks web pages and DNS rebinding from reaching the API through your browser. Request bodies are capped at 1 MiB.
+- **No message content in logs.** The bridge logs that a send was requested, not the text, recipient or file path.
+
+The MCP server sends the token automatically. If you changed `WHATSAPP_BRIDGE_ADDR`, set `WHATSAPP_API_BASE_URL` for the MCP server to match, for example `http://127.0.0.1:9090/api` (add it under `"env"` in the MCP config above).
 
 ## Usage
 
@@ -165,12 +179,13 @@ By default, just the metadata of the media is stored in the local database. The 
 2. The MCP server queries the Go bridge for WhatsApp data or directly to the SQLite database
 3. The Go accesses the WhatsApp API and keeps the SQLite database up to date
 4. Data flows back through the chain to Claude
-5. When sending messages, the request flows from Claude through the MCP server to the Go bridge and to WhatsApp
+5. When sending messages, the request flows from Claude through the MCP server to the Go bridge (over the token-protected loopback API) and to WhatsApp
 
 ## Troubleshooting
 
 - If you encounter permission issues when running uv, you may need to add it to your PATH or use the full path to the executable.
 - Make sure both the Go application and the Python server are running for the integration to work properly.
+- **Send or download fails with a token error or HTTP 401**: the MCP server could not read `whatsapp-bridge/store/api_token`, or it is talking to a bridge from a different checkout. Start the bridge once so it creates the token, and check that the MCP server runs from this checkout as the same user.
 
 ### Authentication Issues
 
